@@ -43,6 +43,41 @@ pub(crate) fn collection_prerequisites() -> Result<()> {
     let inspector = inspect::inspector()?;
     let kver = inspector.kernel.version();
 
+    // Warn if softirqs can run inline on the current task stack from
+    // local_bh_enable() and we have no way to detect that at runtime, as the
+    // softirq would then share the stack context with the interrupted task and
+    // potentially corrupt stack tracking.
+    //
+    // On CONFIG_PREEMPT_RT this is signaled by the RT-only task_struct field.
+    let preempt_rt = matches!(
+        inspector.kernel.get_config_option("CONFIG_PREEMPT_RT"),
+        Ok(Some("y"))
+    );
+    let has_rt_field = inspect::parse_struct("task_struct")?
+        .iter()
+        .any(|field| field == "softirq_disable_cnt");
+    // On arm64, softirqs ran inline on the task stack until
+    // do_softirq_own_stack() was added. There is no struct field for this, so
+    // check for the function itself instead of a kernel version; this also
+    // handles backports. On non-RT arm64 the softirq context is encoded in
+    // thread_info::preempt_count, which is always available (thread_info is
+    // embedded in task_struct since v4.10), so it can still be handled.
+    let arm64 = std::env::consts::ARCH == "aarch64";
+    let arm64_no_softirq_stack = arm64
+        && !inspector
+            .kernel
+            .btf
+            .resolve_types_by_name("do_softirq_own_stack")
+            .map(|types| types.iter().any(|(_, t)| matches!(t, Type::Func(_))))
+            .unwrap_or(false);
+    let inline_softirq = preempt_rt || arm64_no_softirq_stack;
+    let can_detect = has_rt_field || (arm64 && !preempt_rt);
+    if inline_softirq && !can_detect {
+        warn!(
+            "Stack tracking may be unreliable: softirqs sharing the task stack can't be detected."
+        );
+    }
+
     // Check for a potential incompatibility when CONFIG_X86_KERNEL_IBT=y on
     // old kernels. For a full explanation see
     // src/core/probe/kernel/bpf/include/helpers.h.
